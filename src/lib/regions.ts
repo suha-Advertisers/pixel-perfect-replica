@@ -24,7 +24,10 @@ export type Region = {
   cities: string[];
 };
 
-export const regions: Region[] = [
+/** مدينة احتياطية في كل منطقة لمن عُرفت منطقته ولم تُعرف جهته (تُنشأ في قاعدة البيانات بترحيلة 20261211). */
+export const OTHER_CITY = "أخرى";
+
+const baseRegions: Region[] = [
   {
     slug: "riyadh",
     name: "منطقة الرياض",
@@ -112,6 +115,8 @@ export const regions: Region[] = [
     cities: ["الباحة", "بلجرشي", "المندق", "المخواة", "قلوة"],
   },
 ];
+
+export const regions: Region[] = baseRegions.map((r) => ({ ...r, cities: [...r.cities, OTHER_CITY] }));
 
 export function findRegion(slug: string) {
   return regions.find((r) => r.slug === slug);
