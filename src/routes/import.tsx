@@ -47,7 +47,7 @@ const PLATFORM_URL_COLUMN: Record<string, string> = {
 };
 
 type Area = { regions: { slug: string; name_ar: string }[]; cities: { region_slug: string; name_ar: string }[] };
-type Item = { rowNo: number; key: string; patch: Record<string, any>; phone: string | null };
+type Item = { rowNo: number; key: string; patch: Record<string, any>; phone: string | null; fallbackCity?: string | null };
 type Update = { id: string; diff: Record<string, any>; phone: string | null; item: Item };
 type Plan = {
   total: number;
@@ -61,19 +61,39 @@ type Plan = {
   preview: { name: string; platform: string; followers: string; place: string; status: string }[];
 };
 
-function resolveArea(cands: string[], area: Area): { region_slug: string; city: string | null } | null {
+/** مدينة احتياطية موجودة في كل منطقة (ترحيلة 20261211): لمن عُرفت منطقته ولم تُعرف جهته. تُكتب عند الإضافة فقط، وتُدار من الإدارة لاحقًا. */
+const OTHER_CITY = "أخرى";
+
+/** يبحث عن أطول اسم (مدينة أو منطقة) يرد ككلمات كاملة داخل النص: «بلوقرز غرب الرياض» ← غرب الرياض. */
+function containedName<T extends { key: string }>(cands: string[], entries: T[]): T | undefined {
+  const sorted = [...entries].sort((a, b) => b.key.length - a.key.length);
+  for (const raw of cands) {
+    const text = ` ${normalizeAr(raw.replace(/[_\-.()\d]+/g, " "))} `;
+    const hit = sorted.find((e) => e.key && text.includes(` ${e.key} `));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function resolveArea(cands: string[], area: Area): { region_slug: string; city: string | null; fallbackCity: string | null } | null {
   const cityMap = new Map<string, { region_slug: string; name_ar: string }>();
-  for (const c of area.cities) cityMap.set(normalizeAr(c.name_ar), c);
+  for (const c of area.cities) if (c.name_ar !== OTHER_CITY) cityMap.set(normalizeAr(c.name_ar), c); // «أخرى» في كل منطقة فلا تُحلّ بالاسم
   const regionByName = new Map(area.regions.map((r) => [normalizeAr(r.name_ar), r.slug] as const));
   const slugs = new Set(area.regions.map((r) => r.slug));
+  const fallbackFor = (slug: string) => (area.cities.some((c) => c.region_slug === slug && c.name_ar === OTHER_CITY) ? OTHER_CITY : null);
   for (const raw of cands) {
     const c = cityMap.get(normalizeAr(raw));
-    if (c) return { region_slug: c.region_slug, city: c.name_ar };
+    if (c) return { region_slug: c.region_slug, city: c.name_ar, fallbackCity: null };
   }
+  const city = containedName(cands, [...cityMap.entries()].map(([key, c]) => ({ key, ...c })));
+  if (city) return { region_slug: city.region_slug, city: city.name_ar, fallbackCity: null };
   for (const raw of cands) {
     const slug = regionByName.get(normalizeAr(raw)) ?? (slugs.has(raw.trim().toLowerCase()) ? raw.trim().toLowerCase() : undefined);
-    if (slug) return { region_slug: slug, city: null };
+    if (slug) return { region_slug: slug, city: null, fallbackCity: fallbackFor(slug) };
   }
+  // «المنطقة الشرقية» تُذكر في الملفات «الشرقية»: نفهم الاسمين
+  const region = containedName(cands, [...regionByName.entries()].flatMap(([key, slug]) => [key, key.replace(/^المنطقه\s+/, "")].map((k) => ({ key: k, slug }))));
+  if (region) return { region_slug: region.slug, city: null, fallbackCity: fallbackFor(region.slug) };
   return null;
 }
 
@@ -191,7 +211,7 @@ async function buildPlan(file: File): Promise<Plan> {
     const key = keyOf(platform, url, v["username"] ?? "", name);
     const phone = v["phone"] ? cleanPhone(v["phone"]) : null;
     const prev = merged.get(key);
-    merged.set(key, prev ? { rowNo: prev.rowNo, key, patch: { ...prev.patch, ...patch }, phone: phone ?? prev.phone } : { rowNo, key, patch, phone });
+    merged.set(key, prev ? { rowNo: prev.rowNo, key, patch: { ...prev.patch, ...patch }, phone: phone ?? prev.phone, fallbackCity: place.fallbackCity ?? prev.fallbackCity } : { rowNo, key, patch, phone, fallbackCity: place.fallbackCity });
   });
 
   const existing = await fetchAll("id,full_name,username,platform,profile_url,followers,region_slug,city,category,neighborhood,gender,price_attendance,price_home,price_hospitality,price_text,notes,is_verified,instagram_url,snapchat_url,tiktok_url,youtube_url,x_url,deleted_at");
@@ -209,7 +229,10 @@ async function buildPlan(file: File): Promise<Plan> {
       if (preview.length < 8)
         preview.push({ name: item.patch["full_name"], platform: item.patch["platform"] ?? "—", followers: item.patch["followers"] != null ? String(item.patch["followers"]) : "—", place: [item.patch["region_slug"], item.patch["city"]].filter(Boolean).join(" / "), status });
     };
-    if (!e) { inserts.push(item); if (item.phone) phoneUpdates++; label("جديد"); continue; }
+    if (!e) {
+      if (!item.patch["city"] && item.fallbackCity) item.patch = { ...item.patch, city: item.fallbackCity }; // «أخرى» للجدد فقط: لا نكتب فوق مدينة معروفة لمعلن موجود
+      inserts.push(item); if (item.phone) phoneUpdates++; label("جديد"); continue;
+    }
     if (e.deleted_at) { skipped.push({ rowNo: item.rowNo, reason: "موجود في سلة المحذوفات" }); continue; }
     const diff: Record<string, any> = {};
     for (const [k, val] of Object.entries(item.patch)) if (String(e[k] ?? "") !== String(val)) diff[k] = val;
